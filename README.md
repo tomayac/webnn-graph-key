@@ -23,6 +23,40 @@ happen in a different order on every load.
 WebNN enabled (in Chromium,
 `chrome://flags/#web-machine-learning-neural-network`).
 
+## Background
+
+An AI model has two parts. The _recipe_ is a fixed sequence of math steps
+("multiply the input by these numbers, add those, keep only the positive
+results, repeat"). The _ingredients_ are the weights: millions of numbers
+learned during training, and by far the larger part (8 to 102 MB for the sample
+models below).
+
+With WebNN, a page dictates the recipe to the browser one step at a time through
+`MLGraphBuilder`. Each step is a node, and the arrows between steps say which
+result feeds which step. That flowchart is the _graph_. When the page calls
+`build()`, the browser translates the graph into the native format of the chip
+that will run it (CPU, GPU, or NPU, for example through Core ML on macOS), much
+like a compiler turns source code into a program for one processor.
+
+Every visit pays twice: once to download the weights (seconds on a first visit,
+cached per site afterwards), and once to translate the graph (0.2 to 1.4 seconds
+for the sample models, and
+[16 to 85 seconds](https://github.com/webmachinelearning/webnn/issues/807) for
+larger models on Apple devices). Nothing caches the translation today. COS can
+already share the download across sites. The goal of #971 is to share the
+translation too, so that ten sites using one model cost one download and one
+translation per chip.
+
+Reuse needs a name for the translated graph. A hash of the translated bytes
+cannot serve, since those bytes differ per machine and no site knows them in
+advance. A name the site picks cannot serve either, because one site could leave
+an entry under an agreed name for another site to find, which is a tracking
+channel. The name has to be computed by the browser from the recipe and the
+ingredients, so that every site using the same model arrives at it and none can
+choose it. The complication this prototype addresses is that real apps dictate
+the recipe in whatever order their weight downloads finish, so the same model
+arrives as a different sequence of calls on every visit.
+
 ## Method
 
 [`graph-key.js`](graph-key.js) wraps `MLGraphBuilder.prototype` so that every
@@ -48,11 +82,111 @@ const graph = await builder.build({ output });
 console.log(getGraphKey(graph)); // Hex SHA-256.
 ```
 
-In a user agent, the same computation would run in the WebNN implementation, and
-the compiled artifact would be looked up by
-`(graph key, context configuration, implementation fingerprint)`. The user agent
-supplies the fingerprint (backend and version, OS, driver, and hardware) and
-never exposes it to the page.
+## Proposed integration
+
+In a browser, the same computation would run inside the WebNN implementation.
+This section sketches the split between page and browser. The `constant()`
+overload that takes a COS handle is hypothetical; everything else exists today.
+
+### Developer code
+
+The page describes the graph exactly as it does today and passes weights by
+reference:
+
+```js
+// Weights ship as one file with a published SHA-256 and live in COS.
+let handle;
+try {
+  handle = await navigator.crossOriginStorage.getFileHandle(weightsHash);
+} catch {
+  // Not stored yet: download once and write it into COS.
+  handle = await navigator.crossOriginStorage.getFileHandle(weightsHash, {
+    create: true,
+    origins: '*',
+  });
+  const writable = await handle.createWritable();
+  await (await fetch('weights.bin')).body.pipeTo(writable);
+}
+
+// Hypothetical: a constant that references a byte range of a COS file.
+const w = builder.constant(
+  { dataType: 'float32', shape: [32, 3, 3, 3] },
+  handle,
+  { offset: 0, length: 3456 },
+);
+// ...the remaining steps, unchanged...
+const graph = await builder.build({ output }); // Unchanged.
+```
+
+The page chooses no key, calls no `saveGraph()`, and has no cache-hit branch. It
+cannot tell whether a hit happened. In practice, frameworks such as ONNX Runtime
+Web, LiteRT.js, or Transformers.js would contain this code, so most app
+developers would write nothing new. The overload is close to the URL-backed
+initializers discussed at the
+[October 2026 F2F](https://www.w3.org/2026/10/26-webmachinelearning-minutes.html).
+
+### Browser
+
+1. While the graph is described, the browser computes each node's hash. A
+   constant from a COS handle hashes to the stored SHA-256 plus its byte range,
+   so no weight bytes are read.
+2. On `build()`, it combines the node hashes into the graph key, the computation
+   in `graph-key.js`.
+3. It adds a private part: chip, backend and its version, OS, and driver. Pages
+   never see this part.
+4. It checks the gate. A cross-site hit requires that the page may read every
+   referenced COS entry under the COS rules (origin lists, the Public Hash List,
+   and occasional simulated misses).
+5. On a hit, it loads the compiled graph and never reads the weights. The page
+   saves both the download and the compile.
+6. On a miss, it reads the weights from COS, compiles, and stores the result
+   next to the COS entries, sealed with a browser-held key so a compromised
+   process cannot plant a forged one.
+7. It discards compiled graphs when the browser, OS, or driver updates, the way
+   V8 drops cached Wasm code on each release.
+
+Pages that pass plain `ArrayBuffer`s still get a key, computed by hashing the
+bytes, but only for a cache within one site, as in the
+[MLGraph cache explainer](https://github.com/webmachinelearning/webnn/blob/main/cache-explainer.md).
+
+### On disk
+
+The original weights stay in COS next to the compiled graphs:
+
+- Recompiling needs them after every browser, OS, or driver update, and the
+  first time the model runs on another chip.
+- One weights file can feed several graphs: different input shapes, the separate
+  prefill and decode graphs of an LLM, or the partitions a framework creates
+  when some steps fall back to the CPU.
+- COS promises that `getFileHandle(hash)` returns the bytes.
+
+The browser keeps no table from COS hash to graph key. The graph key is
+recomputed from the page's description on every visit, which takes milliseconds,
+and the same weights under a different recipe give a different graph anyway. The
+index maps graph key plus the private part to a compiled result, and each result
+lists the COS entries it was built from:
+
+```
+COS store (exists today)
+  sha256:ab12… → weights.bin (102 MB)
+
+Compiled graph cache (new)
+  (graph 844e84…, Core ML 8.x, NPU, macOS 27.2) → compiled package
+  (graph 844e84…, Core ML 8.x, GPU, macOS 27.2) → compiled package
+  depends on: [sha256:ab12…]
+```
+
+The dependency list drives three things: gating (a page gets a compiled result
+only if it may read every listed entry), eviction (compiled results go when
+their sources go), and storage accounting (charged to COS and to no single
+site). The relation is many-to-many, so the list lives with each compiled entry.
+
+A compiled graph may embed its own copy of the weights, often repacked for the
+chip, which is typical for Core ML. The model then occupies disk once as source
+and once per chip it was compiled for. Backends that can read weights from an
+external file could reference the COS bytes and store only the compiled
+instructions. A browser could also evict the source under storage pressure and
+keep only compiled graphs, at the cost of a download on the next miss.
 
 ## Results
 
