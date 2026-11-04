@@ -85,8 +85,9 @@ console.log(getGraphKey(graph)); // Hex SHA-256.
 ## Proposed integration
 
 In a browser, the same computation would run inside the WebNN implementation.
-This section sketches the split between page and browser. The `constant()`
-overload that takes a COS handle is hypothetical; everything else exists today.
+This section sketches the split between page and browser. The COS calls exist
+today. The `constant()` overload that takes a COS handle and all of the
+browser-side behavior are hypothetical.
 
 ### Developer code
 
