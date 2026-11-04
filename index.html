@@ -1,0 +1,183 @@
+<!doctype html>
+<!--
+SPDX-FileCopyrightText: 2026 Thomas Steiner
+SPDX-License-Identifier: Apache-2.0
+-->
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>WebNN graph key</title>
+    <meta
+      name="description"
+      content="A content-derived cache key for WebNN graphs, independent of builder call order and device."
+    />
+    <style>
+      :root {
+        color-scheme: light dark;
+        --bg: #fff;
+        --fg: #1b1b1f;
+        --muted: #5d5d66;
+        --line: #d9d9de;
+        --ok: #1a7f37;
+        --bad: #b42318;
+        font-family: system-ui, sans-serif;
+      }
+      @media (prefers-color-scheme: dark) {
+        :root {
+          --bg: #141417;
+          --fg: #ececf1;
+          --muted: #a0a0ab;
+          --line: #34343b;
+          --ok: #4ac26b;
+          --bad: #f97066;
+        }
+      }
+      body {
+        background: var(--bg);
+        color: var(--fg);
+        margin: 0 auto;
+        max-width: 60rem;
+        padding: 1rem;
+        line-height: 1.5;
+      }
+      p {
+        color: var(--muted);
+      }
+      button {
+        font: inherit;
+        padding: 0.4rem 0.9rem;
+      }
+      .scroll {
+        overflow-x: auto;
+      }
+      table {
+        border-collapse: collapse;
+        width: 100%;
+        margin-block: 1rem;
+      }
+      th,
+      td {
+        text-align: start;
+        padding: 0.4rem 0.6rem;
+        border-bottom: 1px solid var(--line);
+      }
+      code {
+        font-family: ui-monospace, monospace;
+      }
+      .ok {
+        color: var(--ok);
+      }
+      .bad {
+        color: var(--bad);
+      }
+    </style>
+  </head>
+  <body>
+    <h1>WebNN graph key</h1>
+    <p>
+      Builds the same small graph several ways and compares the content-derived
+      key from <code>graph-key.js</code>. Two builds that differ only in builder
+      call order or device type should get the same key. Changing a single
+      weight byte should change it. See the
+      <a href="https://github.com/tomayac/webnn-graph-key">README</a> for the
+      method and for measurements on the WebNN samples.
+    </p>
+    <button id="run" type="button">Run</button>
+    <div class="scroll">
+      <table>
+        <thead>
+          <tr>
+            <th>Build</th>
+            <th>Device</th>
+            <th>Key (first 16 hex digits)</th>
+            <th>Matches baseline</th>
+          </tr>
+        </thead>
+        <tbody id="rows"></tbody>
+      </table>
+    </div>
+    <p id="status" role="status"></p>
+    <script type="module">
+      import { installGraphKey, getGraphKey } from './graph-key.js';
+
+      const rows = document.querySelector('#rows');
+      const status = document.querySelector('#status');
+
+      const weights = (seed, length) =>
+        Float32Array.from({ length }, (_, i) => Math.sin(seed + i));
+
+      // Two 3x3 convolutions on separate branches, added together. `order`
+      // decides which branch the builder sees first, standing in for the
+      // network-ordered constant fetches in real apps.
+      async function build(deviceType, { order = 'ab', tweak = false } = {}) {
+        const context = await navigator.ml.createContext({ deviceType });
+        const builder = new MLGraphBuilder(context);
+        const desc = { dataType: 'float32', shape: [1, 4, 8, 8] };
+        const input = builder.input('input', desc);
+        const filter = { dataType: 'float32', shape: [4, 4, 3, 3] };
+        const branch = (seed) => {
+          const data = weights(seed, 144);
+          if (tweak && seed === 2) data[0] += 1e-3;
+          const w = builder.constant(filter, data);
+          return builder.relu(
+            builder.conv2d(input, w, { padding: [1, 1, 1, 1] }),
+          );
+        };
+        const [a, b] =
+          order === 'ab'
+            ? [branch(1), branch(2)]
+            : (() => {
+                const second = branch(2);
+                return [branch(1), second];
+              })();
+        const graph = await builder.build({ output: builder.add(a, b) });
+        const key = getGraphKey(graph);
+        graph.destroy();
+        context.destroy();
+        return key;
+      }
+
+      document.querySelector('#run').addEventListener('click', async () => {
+        rows.replaceChildren();
+        if (!('ml' in navigator)) {
+          status.textContent =
+            'WebNN is not available. In Chromium, enable chrome://flags/#web-machine-learning-neural-network.';
+          return;
+        }
+        installGraphKey();
+        status.textContent = 'Running…';
+        let baseline;
+        const add = (label, device, key) => {
+          baseline ??= key;
+          const tr = document.createElement('tr');
+          const same = key === baseline;
+          for (const text of [label, device, key.slice(0, 16)]) {
+            const td = document.createElement('td');
+            td.textContent = text;
+            tr.append(td);
+          }
+          const td = document.createElement('td');
+          td.textContent = same ? 'yes' : 'no';
+          td.className = same ? 'ok' : 'bad';
+          tr.append(td);
+          rows.append(tr);
+        };
+        for (const device of ['cpu', 'gpu', 'npu']) {
+          try {
+            add('Branch A first', device, await build(device));
+            add('Branch B first', device, await build(device, { order: 'ba' }));
+          } catch (error) {
+            status.textContent = `${device}: ${error.message}`;
+          }
+        }
+        add(
+          'One weight byte changed',
+          'cpu',
+          await build('cpu', { tweak: true }),
+        );
+        status.textContent = 'Done.';
+      });
+    </script>
+  </body>
+</html>
