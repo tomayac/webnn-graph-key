@@ -20,6 +20,13 @@
  *
  * Constants created from an `MLTensor` have no bytes the page can hash, so they
  * make the graph unkeyable: `getGraphKey()` then resolves to `null`.
+ *
+ * A constant backed by a byte range of a `Blob` hashes to its descriptor, the
+ * SHA-256 of the whole `Blob`, and the range. This models the proposed
+ * `constant(descriptor, blob, {offset, length})` overload, where a `File` read
+ * from Cross-Origin Storage carries the hash of its entry, so a user agent
+ * never reads the bytes to key the graph. `constantFromBlob()` emulates that
+ * overload in browsers that lack it.
  */
 
 const encoder = new TextEncoder();
@@ -46,6 +53,34 @@ const describe = (descriptor) => ({
 const bytesOf = (view) =>
   new Uint8Array(view.buffer, view.byteOffset, view.byteLength);
 
+// `MLOperand` -> Promise<hex digest | UNKEYABLE>.
+const nodes = new WeakMap();
+
+// `Blob` -> Promise<hex digest>, so that many constants backed by one weights
+// file hash it once. A user agent would use the stored COS hash instead.
+const blobHashes = new WeakMap();
+const hashBlob = (blob) => {
+  if (!blobHashes.has(blob)) {
+    blobHashes.set(
+      blob,
+      blob.arrayBuffer().then((buffer) => sha256(buffer)),
+    );
+  }
+  return blobHashes.get(blob);
+};
+
+const rangeOf = (blob, { offset = 0, length = blob.size - offset } = {}) => ({
+  offset,
+  length,
+});
+
+const blobNode = (descriptor, blob, range) =>
+  hashBlob(blob).then((hash) =>
+    hashJSON(['constant', describe(descriptor), { blob: hash, ...range }]),
+  );
+
+const isBlob = (value) => typeof Blob !== 'undefined' && value instanceof Blob;
+
 /**
  * Installs the wrappers. Returns `uninstall()`, which restores the original
  * methods. Graphs built while installed can be looked up with `getGraphKey()`.
@@ -56,8 +91,6 @@ export function installGraphKey() {
     return proto.__graphKeyInstalled;
   }
   const originals = new Map();
-  // `MLOperand` -> Promise<hex digest | UNKEYABLE>.
-  const nodes = new WeakMap();
   const nodeOf = (operand) => {
     const node = nodes.get(operand);
     // An operand built before installation, or by an unwrapped method.
@@ -117,6 +150,9 @@ export function installGraphKey() {
       );
     } else if (typeof MLTensor !== 'undefined' && args[0] instanceof MLTensor) {
       node = Promise.resolve(UNKEYABLE);
+    } else if (isBlob(args[1])) {
+      // The proposed overload, in a browser that has it.
+      node = blobNode(args[0], args[1], rangeOf(args[1], args[2]));
     } else {
       const [descriptor, data] = args;
       const bytes = ArrayBuffer.isView(data) ? bytesOf(data) : data;
@@ -195,4 +231,23 @@ const graphKeys = new WeakMap();
  */
 export function getGraphKey(graph) {
   return graphKeys.get(graph);
+}
+
+/**
+ * Emulates the proposed `builder.constant(descriptor, blob, {offset, length})`
+ * overload: reads the byte range of `blob`, creates the constant from it, and
+ * keys the constant by the hash of the whole `blob` plus the range, as a user
+ * agent would key a `File` read from Cross-Origin Storage. `length` defaults
+ * to the rest of the `Blob`.
+ */
+export async function constantFromBlob(builder, descriptor, blob, options) {
+  const range = rangeOf(blob, options);
+  const bytes = await blob
+    .slice(range.offset, range.offset + range.length)
+    .arrayBuffer();
+  const operand = builder.constant(descriptor, bytes);
+  if (MLGraphBuilder.prototype.__graphKeyInstalled) {
+    nodes.set(operand, blobNode(descriptor, blob, range));
+  }
+  return operand;
 }

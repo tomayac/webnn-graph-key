@@ -79,7 +79,10 @@ SPDX-License-Identifier: Apache-2.0
       Builds the same small graph several ways and compares the content-derived
       key from <code>graph-key.js</code>. Two builds that differ only in builder
       call order or device type should get the same key. Changing a single
-      weight byte should change it. See the
+      weight byte should change it. The <code>Blob</code> rows read both filters
+      as byte ranges of one weights file, emulating the proposed
+      <code>constant(descriptor, blob, {offset, length})</code> overload, and
+      are compared with their own baseline. See the
       <a href="https://github.com/tomayac/webnn-graph-key">README</a> for the
       method and for measurements on the WebNN samples.
     </p>
@@ -99,7 +102,11 @@ SPDX-License-Identifier: Apache-2.0
     </div>
     <p id="status" role="status"></p>
     <script type="module">
-      import { installGraphKey, getGraphKey } from './graph-key.js';
+      import {
+        installGraphKey,
+        getGraphKey,
+        constantFromBlob,
+      } from './graph-key.js';
 
       const rows = document.querySelector('#rows');
       const status = document.querySelector('#status');
@@ -109,27 +116,37 @@ SPDX-License-Identifier: Apache-2.0
 
       // Two 3x3 convolutions on separate branches, added together. `order`
       // decides which branch the builder sees first, standing in for the
-      // network-ordered constant fetches in real apps.
-      async function build(deviceType, { order = 'ab', tweak = false } = {}) {
+      // network-ordered constant fetches in real apps. With `blob`, both
+      // filters are byte ranges of one weights file.
+      async function build(
+        deviceType,
+        { order = 'ab', tweak = false, blob = false } = {},
+      ) {
         const context = await navigator.ml.createContext({ deviceType });
         const builder = new MLGraphBuilder(context);
         const desc = { dataType: 'float32', shape: [1, 4, 8, 8] };
         const input = builder.input('input', desc);
         const filter = { dataType: 'float32', shape: [4, 4, 3, 3] };
-        const branch = (seed) => {
-          const data = weights(seed, 144);
-          if (tweak && seed === 2) data[0] += 1e-3;
-          const w = builder.constant(filter, data);
+        const data = [weights(1, 144), weights(2, 144)];
+        if (tweak) data[1][0] += 1e-3;
+        const file = new Blob(data);
+        const branch = async (seed) => {
+          const w = blob
+            ? await constantFromBlob(builder, filter, file, {
+                offset: (seed - 1) * data[0].byteLength,
+                length: data[0].byteLength,
+              })
+            : builder.constant(filter, data[seed - 1]);
           return builder.relu(
             builder.conv2d(input, w, { padding: [1, 1, 1, 1] }),
           );
         };
         const [a, b] =
           order === 'ab'
-            ? [branch(1), branch(2)]
-            : (() => {
-                const second = branch(2);
-                return [branch(1), second];
+            ? [await branch(1), await branch(2)]
+            : await (async () => {
+                const second = await branch(2);
+                return [await branch(1), second];
               })();
         const graph = await builder.build({ output: builder.add(a, b) });
         const key = getGraphKey(graph);
@@ -147,11 +164,11 @@ SPDX-License-Identifier: Apache-2.0
         }
         installGraphKey();
         status.textContent = 'Running…';
-        let baseline;
-        const add = (label, device, key) => {
-          baseline ??= key;
+        const baselines = {};
+        const add = (label, device, key, group = 'buffer') => {
+          baselines[group] ??= key;
           const tr = document.createElement('tr');
-          const same = key === baseline;
+          const same = key === baselines[group];
           for (const text of [label, device, key.slice(0, 16)]) {
             const td = document.createElement('td');
             td.textContent = text;
@@ -167,6 +184,18 @@ SPDX-License-Identifier: Apache-2.0
           try {
             add('Branch A first', device, await build(device));
             add('Branch B first', device, await build(device, { order: 'ba' }));
+            add(
+              'Blob, branch A first',
+              device,
+              await build(device, { blob: true }),
+              'blob',
+            );
+            add(
+              'Blob, branch B first',
+              device,
+              await build(device, { blob: true, order: 'ba' }),
+              'blob',
+            );
           } catch (error) {
             status.textContent = `${device}: ${error.message}`;
           }
@@ -175,6 +204,12 @@ SPDX-License-Identifier: Apache-2.0
           'One weight byte changed',
           'cpu',
           await build('cpu', { tweak: true }),
+        );
+        add(
+          'Blob, one weight byte changed',
+          'cpu',
+          await build('cpu', { blob: true, tweak: true }),
+          'blob',
         );
         status.textContent = 'Done.';
       });

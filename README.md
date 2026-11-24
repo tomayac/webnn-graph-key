@@ -82,6 +82,12 @@ const graph = await builder.build({ output });
 console.log(getGraphKey(graph)); // Hex SHA-256.
 ```
 
+`constantFromBlob(builder, descriptor, blob, { offset, length })` emulates the
+[proposed](#proposed-integration) `constant()` overload that takes a `Blob`. It
+reads the byte range and keys the constant by the hash of the whole `Blob` plus
+the range, so constants sliced from one weights file get the same key in any
+builder order.
+
 ## Proposed integration
 
 In a browser, the same computation would run inside the WebNN implementation.
