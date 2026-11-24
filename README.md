@@ -86,8 +86,8 @@ console.log(getGraphKey(graph)); // Hex SHA-256.
 
 In a browser, the same computation would run inside the WebNN implementation.
 This section sketches the split between page and browser. The COS calls exist
-today. The `constant()` overload that takes a COS handle and all of the
-browser-side behavior are hypothetical.
+today. The `constant()` overload that takes a `Blob` and all of the browser-side
+behavior are hypothetical.
 
 ### Developer code
 
@@ -109,35 +109,43 @@ try {
   await (await fetch('weights.bin')).body.pipeTo(writable);
 }
 
-// Hypothetical: a constant that references a byte range of a COS file.
+// Hypothetical: a constant backed by a byte range of a Blob, here a File read
+// from COS. The bytes are read when build() runs.
+const file = await handle.getFile();
 const w = builder.constant(
   { dataType: 'float32', shape: [32, 3, 3, 3] },
-  handle,
+  file,
   { offset: 0, length: 3456 },
 );
 // ...the remaining steps, unchanged...
 const graph = await builder.build({ output }); // Unchanged.
 ```
 
-The page chooses no key, calls no `saveGraph()`, and has no cache-hit branch. It
-cannot tell whether a hit happened. In practice, frameworks such as ONNX Runtime
-Web, LiteRT.js, or Transformers.js would contain this code, so most app
-developers would write nothing new. The overload is close to the URL-backed
+The overload accepts any `Blob`. A `File` read from COS carries the hash of its
+COS entry. The page chooses no key, calls no `saveGraph()`, and has no cache-hit
+branch. It cannot tell whether a hit happened. In practice, frameworks such as
+ONNX Runtime Web, LiteRT.js, or Transformers.js would contain this code, so most
+app developers would write nothing new. The overload is close to the URL-backed
 initializers discussed at the
 [October 2026 F2F](https://www.w3.org/2026/10/26-webmachinelearning-minutes.html).
 
 ### Browser
 
 1. While the graph is described, the browser computes each node's hash. A
-   constant from a COS handle hashes to the stored SHA-256 plus its byte range,
-   so no weight bytes are read.
+   constant from a `File` read from COS hashes to the stored SHA-256 plus its
+   byte range, so no weight bytes are read.
 2. On `build()`, it combines the node hashes into the graph key, the computation
    in `graph-key.js`.
 3. It adds a private part: chip, backend and its version, OS, and driver. Pages
    never see this part.
 4. It checks the gate. A cross-site hit requires that the page may read every
    referenced COS entry under the COS rules (origin lists, the Public Hash List,
-   and occasional simulated misses).
+   and occasional simulated misses). Each hit also costs one lookup from the
+   cross-site lookup budget, because the graph structure and options are
+   page-chosen
+   ([COS derived artifacts](https://wicg.github.io/cross-origin-storage/#derived-artifacts)).
+   Once the budget is spent, the browser compiles anew, as if no compiled graph
+   existed.
 5. On a hit, it loads the compiled graph and never reads the weights. The page
    saves both the download and the compile.
 6. On a miss, it reads the weights from COS, compiles, and stores the result
@@ -146,8 +154,8 @@ initializers discussed at the
 7. It discards compiled graphs when the browser, OS, or driver updates, the way
    V8 drops cached Wasm code on each release.
 
-Pages that pass plain `ArrayBuffer`s still get a key, computed by hashing the
-bytes, but only for a cache within one site, as in the
+Pages that pass plain `ArrayBuffer`s or other `Blob`s still get a key, computed
+by hashing the bytes, but only for a cache within one site, as in the
 [MLGraph cache explainer](https://github.com/webmachinelearning/webnn/blob/main/cache-explainer.md).
 
 ### On disk
@@ -258,8 +266,8 @@ node bench/samples.mjs --port 9222 --runs 3 --devices cpu,gpu,npu
   explicit default versus an omitted option, produce different keys. A user
   agent would normalize arguments first, since it already validates them.
 - Hashing `ArrayBuffer` constants touches every byte once. Constants backed by
-  COS handles would let the user agent use the stored hash without reading the
-  bytes.
+  `File`s read from COS would let the user agent use the stored hash without
+  reading the bytes.
 
 ## License
 
