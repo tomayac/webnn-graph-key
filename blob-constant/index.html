@@ -1,0 +1,185 @@
+<!doctype html>
+<!--
+  SPDX-FileCopyrightText: 2026 Thomas Steiner
+  SPDX-License-Identifier: Apache-2.0
+-->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>WebNN constant() backed by a Blob from Cross-Origin Storage</title>
+<style>
+  :root { color-scheme: light dark; font-family: system-ui, sans-serif; }
+  body { max-width: 46rem; margin: 2rem auto; padding: 0 1rem; line-height: 1.5; }
+  code, pre { font-family: ui-monospace, monospace; font-size: 0.9em; }
+  pre { background: color-mix(in srgb, currentColor 8%, transparent); padding: 1rem; overflow-x: auto; }
+  ol { padding-left: 1.25rem; }
+  li { margin: 0.25rem 0; }
+  .pass { color: #1a7f37; }
+  .fail { color: #cf222e; }
+  .skip { color: #9a6700; }
+  button { font: inherit; padding: 0.4rem 1rem; }
+</style>
+</head>
+<body>
+<h1>WebNN <code>constant()</code> backed by a Blob</h1>
+<p>
+  Checks the <code>MLGraphBuilder.constant(descriptor, blob, {offset, length})</code>
+  overload proposed in
+  <a href="https://github.com/webmachinelearning/webnn/issues/971">webmachinelearning/webnn#971</a>.
+  The page stores one weights file in
+  <a href="https://wicg.github.io/cross-origin-storage/">Cross-Origin Storage</a>,
+  reads it back as a <code>File</code>, and backs two constants with byte
+  ranges of it: a 27&nbsp;×&nbsp;32 weight matrix and a 32-element bias. It
+  then computes <code>matmul(x, w) + b</code> and compares the result with
+  the same computation in JavaScript. See also the
+  <a href="../">graph key demo</a>.
+</p>
+<button id="run">Run the check</button>
+<ol id="log"></ol>
+<pre id="code"></pre>
+<script>
+'use strict';
+
+const ROWS = 27;
+const COLS = 32;
+// 3456 bytes hold the 27 × 32 float32 weights; the 32 float32 biases follow.
+const WEIGHTS_BYTES = ROWS * COLS * 4;
+const BIAS_BYTES = COLS * 4;
+
+const log = document.querySelector('#log');
+
+function report(text, status = '') {
+  const li = document.createElement('li');
+  li.textContent = text;
+  if (status) {
+    li.className = status;
+  }
+  log.append(li);
+}
+
+// Deterministic weights and biases in one buffer, plus a random tail so that
+// every run stores bytes of its own.
+function makeWeightsFile() {
+  const values = new Float32Array(ROWS * COLS + COLS + 1);
+  for (let i = 0; i < ROWS * COLS + COLS; ++i) {
+    values[i] = Math.sin(i * 0.37) * 0.5;
+  }
+  values[ROWS * COLS + COLS] = Math.random();
+  return values;
+}
+
+async function sha256Hex(bytes) {
+  const digest = await crypto.subtle.digest('SHA-256', bytes);
+  return Array.from(new Uint8Array(digest), (b) => b.toString(16).padStart(2, '0')).join('');
+}
+
+// Whether `constant()` accepts a Blob and a byte range. Without the overload,
+// the Blob fails the existing overloads' argument conversion with a TypeError.
+function supportsBlobConstants(context) {
+  try {
+    new MLGraphBuilder(context).constant(
+      {dataType: 'float32', shape: [1]}, new Blob([new Float32Array(1)]),
+      {offset: 0, length: 4});
+    return true;
+  } catch (e) {
+    if (e.name === 'TypeError') {
+      return false;
+    }
+    throw e;
+  }
+}
+
+function reference(x, values) {
+  const out = new Float32Array(COLS);
+  for (let j = 0; j < COLS; ++j) {
+    let sum = 0;
+    for (let i = 0; i < ROWS; ++i) {
+      sum = Math.fround(sum + Math.fround(x[i] * values[i * COLS + j]));
+    }
+    out[j] = Math.fround(sum + values[ROWS * COLS + j]);
+  }
+  return out;
+}
+
+async function run() {
+  log.replaceChildren();
+
+  if (!('ml' in navigator)) {
+    report('WebNN is not available in this browser.', 'skip');
+    return;
+  }
+  if (!('crossOriginStorage' in navigator)) {
+    report('Cross-Origin Storage is not available. Start the browser with ' +
+      '--enable-features=CrossOriginStorage, or turn it on in about://flags.', 'skip');
+    return;
+  }
+  const context = await navigator.ml.createContext();
+  if (!supportsBlobConstants(context)) {
+    report('This browser has no constant() overload that takes a Blob.', 'skip');
+    return;
+  }
+  report('WebNN, Cross-Origin Storage, and the Blob overload of constant() are available.');
+
+  // Store the weights file under its SHA-256 hash, then read it back.
+  const values = makeWeightsFile();
+  const value = await sha256Hex(values);
+  const hash = {algorithm: 'SHA-256', value};
+  const writable = await (await navigator.crossOriginStorage.getFileHandle(
+    hash, {create: true})).createWritable();
+  await writable.write(new Blob([values]));
+  await writable.close();
+  const weights = await (await navigator.crossOriginStorage.getFileHandle(hash)).getFile();
+  report(`Stored and read back a ${weights.size}-byte weights file, SHA-256 ${value.slice(0, 12)}…`);
+
+  // The example from webnn#971, with a bias from a second range of the file.
+  const builder = new MLGraphBuilder(context);
+  const input = builder.input('input', {dataType: 'float32', shape: [1, ROWS]});
+  const w = builder.constant({dataType: 'float32', shape: [ROWS, COLS]}, weights,
+    {offset: 0, length: WEIGHTS_BYTES});
+  const b = builder.constant({dataType: 'float32', shape: [COLS]}, weights,
+    {offset: WEIGHTS_BYTES, length: BIAS_BYTES});
+  const output = builder.add(builder.matmul(input, w), b);
+  const started = performance.now();
+  const graph = await builder.build({output});
+  report(`Built the graph in ${(performance.now() - started).toFixed(1)} ms.`);
+
+  const x = Float32Array.from({length: ROWS}, (_, i) => (i % 5) - 2);
+  const inputTensor = await context.createTensor(
+    {dataType: 'float32', shape: [1, ROWS], writable: true});
+  const outputTensor = await context.createTensor(
+    {dataType: 'float32', shape: [1, COLS], readable: true});
+  context.writeTensor(inputTensor, x);
+  context.dispatch(graph, {input: inputTensor}, {output: outputTensor});
+  const actual = new Float32Array(await context.readTensor(outputTensor));
+  graph.destroy();
+  context.destroy();
+
+  const expected = reference(x, values);
+  const maxError = Math.max(...actual.map((v, i) => Math.abs(v - expected[i])));
+  if (maxError < 1e-3) {
+    report(`PASS: all ${COLS} outputs match the JavaScript computation ` +
+      `(largest difference ${maxError.toExponential(2)}).`, 'pass');
+  } else {
+    report(`FAIL: the outputs differ from the JavaScript computation by up to ${maxError}.`, 'fail');
+  }
+}
+
+document.querySelector('#run').addEventListener('click', () => {
+  run().catch((e) => report(`FAIL: ${e.name}: ${e.message}`, 'fail'));
+});
+
+// Show the part of the code that matters.
+document.querySelector('#code').textContent =
+`const weights = await (await navigator.crossOriginStorage.getFileHandle(hash)).getFile();
+const builder = new MLGraphBuilder(context);
+const input = builder.input('input', {dataType: 'float32', shape: [1, 27]});
+// 3456 bytes hold 27 × 32 float32 values; the 32 biases follow.
+const w = builder.constant({dataType: 'float32', shape: [27, 32]}, weights,
+  {offset: 0, length: 3456});
+const b = builder.constant({dataType: 'float32', shape: [32]}, weights,
+  {offset: 3456, length: 128});
+const graph = await builder.build({output: builder.add(builder.matmul(input, w), b)});`;
+</script>
+</body>
+</html>
