@@ -26,7 +26,8 @@ WebNN enabled (in Chromium,
 **[Check the `constant()` overload that takes a `Blob`](https://tomayac.github.io/webnn-graph-key/blob-constant/)**
 in the
 [experimental Chromium build](https://github.com/tomayac/Chromium/releases/tag/chromium-cos-macos-arm64-2026-12-10)
-that implements it, started with `--enable-features=CrossOriginStorage`.
+that implements it, started with
+`--enable-features=CrossOriginStorage,WebMachineLearningNeuralNetwork`.
 
 ## Background
 

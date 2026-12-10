@@ -90,8 +90,10 @@
         href="https://github.com/tomayac/Chromium/releases/tag/chromium-cos-macos-arm64-2026-12-10"
         >experimental Chromium build</a
       >
-      started with <code>--enable-features=CrossOriginStorage</code>. See also
-      the <a href="../">graph key demo</a>.
+      started with
+      <code
+        >--enable-features=CrossOriginStorage,WebMachineLearningNeuralNetwork</code
+      >. See also the <a href="../">graph key demo</a>.
     </p>
     <button id="run">Run the check</button>
     <ol id="log"></ol>
@@ -189,13 +191,17 @@
         log.replaceChildren();
 
         if (!("ml" in navigator)) {
-          report("WebNN is not available in this browser.", "skip");
+          report(
+            "WebNN is not available. Start the browser with " +
+              "--enable-features=CrossOriginStorage,WebMachineLearningNeuralNetwork.",
+            "skip",
+          );
           return;
         }
         if (!("crossOriginStorage" in navigator)) {
           report(
             "Cross-Origin Storage is not available. Start the browser with " +
-              "--enable-features=CrossOriginStorage, or turn it on in about://flags.",
+              "--enable-features=CrossOriginStorage,WebMachineLearningNeuralNetwork.",
             "skip",
           );
           return;
