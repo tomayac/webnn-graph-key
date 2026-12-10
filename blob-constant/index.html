@@ -67,6 +67,12 @@
       the same computation in JavaScript.
     </p>
     <p>
+      The file is stored readable by every origin. After a run, the page links
+      to itself on another site with the file's hash in the URL. There, it skips
+      storing, reads the file that the first site stored, and builds the same
+      graph from it, so the weights never cross the network a second time.
+    </p>
+    <p>
       The overload is available in an
       <a
         href="https://github.com/tomayac/Chromium/releases/tag/chromium-cos-macos-arm64-2026-12-10"
@@ -77,6 +83,9 @@
     </p>
     <button id="run">Run the check</button>
     <ol id="log"></ol>
+    <p id="share" hidden>
+      Now open <a id="other"></a> to read the same file from another site.
+    </p>
     <pre id="code"></pre>
     <script>
       "use strict";
@@ -88,6 +97,24 @@
       const BIAS_BYTES = COLS * 4;
 
       const log = document.querySelector("#log");
+
+      // In read mode, the hash of a file that another site stored.
+      const storedHash = new URLSearchParams(location.search).get("hash");
+      const readMode = /^[0-9a-f]{64}$/.test(storedHash ?? "");
+
+      // The page on the other site. `cos-wpt-alt.github.io` mirrors this
+      // repository, and the two `github.io` subdomains are separate sites.
+      const SITES = [
+        "https://tomayac.github.io/webnn-graph-key/blob-constant/",
+        "https://cos-wpt-alt.github.io/webnn-graph-key/blob-constant/",
+      ];
+      function otherSiteURL(value) {
+        const url = new URL(
+          location.hostname === "cos-wpt-alt.github.io" ? SITES[0] : SITES[1],
+        );
+        url.searchParams.set("hash", value);
+        return url;
+      }
 
       function report(text, status = "") {
         const li = document.createElement("li");
@@ -173,22 +200,48 @@
           "WebNN, Cross-Origin Storage, and the Blob overload of constant() are available.",
         );
 
-        // Store the weights file under its SHA-256 hash, then read it back.
-        const values = makeWeightsFile();
-        const value = await sha256Hex(values);
-        const hash = { algorithm: "SHA-256", value };
-        const writable = await (
-          await navigator.crossOriginStorage.getFileHandle(hash, {
-            create: true,
-          })
-        ).createWritable();
-        await writable.write(new Blob([values]));
-        await writable.close();
-        const weights = await (
-          await navigator.crossOriginStorage.getFileHandle(hash)
-        ).getFile();
+        // Store the weights file under its SHA-256 hash, readable by every
+        // origin, then read it back. In read mode, only read it.
+        let value = storedHash;
+        if (!readMode) {
+          const bytes = makeWeightsFile();
+          value = await sha256Hex(bytes);
+          const writable = await (
+            await navigator.crossOriginStorage.getFileHandle(
+              { algorithm: "SHA-256", value },
+              { create: true, origins: "*" },
+            )
+          ).createWritable();
+          await writable.write(new Blob([bytes]));
+          await writable.close();
+        }
+        let weights;
+        try {
+          weights = await (
+            await navigator.crossOriginStorage.getFileHandle({
+              algorithm: "SHA-256",
+              value,
+            })
+          ).getFile();
+        } catch (e) {
+          if (readMode && e.name === "NotFoundError") {
+            report(
+              "FAIL: the file is not readable here. Either it is not stored in " +
+                "this browser profile, or this site's cross-site lookup budget " +
+                "is used up.",
+              "fail",
+            );
+            return;
+          }
+          throw e;
+        }
+        const values = new Float32Array(await weights.arrayBuffer());
         report(
-          `Stored and read back a ${weights.size}-byte weights file, SHA-256 ${value.slice(0, 12)}…`,
+          readMode
+            ? `Read a ${weights.size}-byte weights file that another site stored, ` +
+                `SHA-256 ${value.slice(0, 12)}…, without downloading it.`
+            : `Stored and read back a ${weights.size}-byte weights file, ` +
+                `SHA-256 ${value.slice(0, 12)}…`,
         );
 
         // The example from webnn#971, with a bias from a second range of the file.
@@ -245,6 +298,11 @@
               `(largest difference ${maxError.toExponential(2)}).`,
             "pass",
           );
+          if (!readMode) {
+            const other = document.querySelector("#other");
+            other.href = other.textContent = otherSiteURL(value);
+            document.querySelector("#share").hidden = false;
+          }
         } else {
           report(
             `FAIL: the outputs differ from the JavaScript computation by up to ${maxError}.`,
@@ -253,7 +311,12 @@
         }
       }
 
+      if (readMode) {
+        document.querySelector("#run").textContent =
+          "Run the check on the stored file";
+      }
       document.querySelector("#run").addEventListener("click", () => {
+        document.querySelector("#share").hidden = true;
         run().catch((e) => report(`FAIL: ${e.name}: ${e.message}`, "fail"));
       });
 
