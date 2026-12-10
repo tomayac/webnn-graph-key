@@ -23,6 +23,11 @@ happen in a different order on every load.
 WebNN enabled (in Chromium,
 `chrome://flags/#web-machine-learning-neural-network`).
 
+**[Check the `constant()` overload that takes a `Blob`](https://tomayac.github.io/webnn-graph-key/blob-constant/)**
+in the
+[experimental Chromium build](https://github.com/tomayac/Chromium/releases/tag/chromium-cos-macos-arm64-2026-12-10)
+that implements it, started with `--enable-features=CrossOriginStorage`.
+
 ## Background
 
 An AI model has two parts. The _recipe_ is a fixed sequence of math steps
@@ -74,7 +79,7 @@ from an `MLTensor` has no bytes the page can hash, so a graph containing one
 gets no key.
 
 ```js
-import { installGraphKey, getGraphKey } from './graph-key.js';
+import { installGraphKey, getGraphKey } from "./graph-key.js";
 
 installGraphKey();
 // Build as usual.
@@ -86,14 +91,16 @@ console.log(getGraphKey(graph)); // Hex SHA-256.
 [proposed](#proposed-integration) `constant()` overload that takes a `Blob`. It
 reads the byte range and keys the constant by the hash of the whole `Blob` plus
 the range, so constants sliced from one weights file get the same key in any
-builder order.
+builder order. In a browser that has the overload, `installGraphKey()` keys
+constants created through it the same way.
 
 ## Proposed integration
 
 In a browser, the same computation would run inside the WebNN implementation.
 This section sketches the split between page and browser. The COS calls exist
-today. The `constant()` overload that takes a `Blob` and all of the browser-side
-behavior are hypothetical.
+today. The `constant()` overload that takes a `Blob` exists in an
+[experimental Chromium build](https://github.com/tomayac/Chromium/releases/tag/chromium-cos-macos-arm64-2026-12-10),
+where the range is required. The browser-side caching behavior is hypothetical.
 
 ### Developer code
 
@@ -109,17 +116,17 @@ try {
   // Not stored yet: download once and write it into COS.
   handle = await navigator.crossOriginStorage.getFileHandle(weightsHash, {
     create: true,
-    origins: '*',
+    origins: "*",
   });
   const writable = await handle.createWritable();
-  await (await fetch('weights.bin')).body.pipeTo(writable);
+  await (await fetch("weights.bin")).body.pipeTo(writable);
 }
 
 // Hypothetical: a constant backed by a byte range of a Blob, here a File read
 // from COS. The bytes are read when build() runs.
 const file = await handle.getFile();
 const w = builder.constant(
-  { dataType: 'float32', shape: [32, 3, 3, 3] },
+  { dataType: "float32", shape: [32, 3, 3, 3] },
   file,
   { offset: 0, length: 3456 },
 );
