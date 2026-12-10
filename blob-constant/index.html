@@ -8,6 +8,16 @@
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <title>WebNN constant() backed by a Blob from Cross-Origin Storage</title>
+    <!--
+      GitHub Pages cannot send the Cross-Origin-Storage-Allow-Origin header
+      that a write naming other origins needs, so a service worker adds it.
+      It reloads the page once on the first visit.
+      https://github.com/tomayac/cos-serviceworker
+    -->
+    <script
+      src="cos-serviceworker.js"
+      data-allow-origin="https://tomayac.github.io https://cos-wpt-alt.github.io"
+    ></script>
     <style>
       :root {
         color-scheme: light dark;
@@ -67,10 +77,12 @@
       the same computation in JavaScript.
     </p>
     <p>
-      The file is stored readable by every origin. After a run, the page links
-      to itself on another site with the file's hash in the URL. There, it skips
-      storing, reads the file that the first site stored, and builds the same
-      graph from it, so the weights never cross the network a second time.
+      The file is stored readable by this page's two sites,
+      <code>tomayac.github.io</code> and <code>cos-wpt-alt.github.io</code>.
+      After a run, the page links to itself on the other site with the file's
+      hash in the URL. There, it skips storing, reads the file that the first
+      site stored, and builds the same graph from it, so the weights never cross
+      the network a second time.
     </p>
     <p>
       The overload is available in an
@@ -209,7 +221,12 @@
           const writable = await (
             await navigator.crossOriginStorage.getFileHandle(
               { algorithm: "SHA-256", value },
-              { create: true, origins: "*" },
+              // Named origins: `"*"` takes effect only for hashes on the
+              // Public Hash List, and these bytes are new on every run.
+              {
+                create: true,
+                origins: SITES.map((url) => new URL(url).origin),
+              },
             )
           ).createWritable();
           await writable.write(new Blob([bytes]));
